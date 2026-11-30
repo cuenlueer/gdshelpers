@@ -1,7 +1,7 @@
 import itertools
 import json
 import numpy as np
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from shapely.affinity import translate, rotate
 from shapely.geometry import box
 
@@ -15,6 +15,7 @@ from gdshelpers.geometry import geometric_union
 from gdshelpers.parts.port import Port
 import gdshelpers.helpers.layers as std_layers
 import klayout.db as db
+import math
 
 
 # Top-level processing function (pickleable)
@@ -30,6 +31,11 @@ def _process_layer_worker(args):
             }
         )
     return layer_data
+
+
+def _valid_bounds(b) -> bool:
+    """True iff *b* is a 4-tuple of finite numbers (i.e. a usable envelope)."""
+    return b is not None and len(b) == 4 and all(math.isfinite(v) for v in b)
 
 
 class Cell:
@@ -52,54 +58,61 @@ class Cell:
         # self._bounds is None if the bounds need to be recalculated or if the cell is empty (in which case
         # recalculating them is cheap and we don't need to cache them)
 
-    @property
-    def bounds(self):
-        """
-        The outer bounding box of the cell. Returns `None` if it is empty.
-        """
-        return self.get_bounds(layers=None)
-
     def get_bounds(self, layers: Optional[List[int]] = None):
         """
         Calculates and returns the envelope for the given layers.
         Returns `None` if it is empty.
         """
-        # Go through all layers
-        bounds = []
+        bounds: List[Tuple[float, float, float, float]] = []
+
+        # --- Global cache or per-layer accumulation -----------------------------
         if layers is None and self._bounds is not None:
-            bounds += [self._bounds]
+            bounds.append(self._bounds)
         else:
-            for layer in layers or self.layer_dict.keys():
+            for layer in (
+                layers if layers is not None else self.layer_dict.keys()
+            ):
                 for geo in self.layer_dict.get(layer, []):
-                    geo_bounds = (
-                        geo.get_shapely_object().bounds
+                    geom = (
+                        geo.get_shapely_object()
                         if hasattr(geo, "get_shapely_object")
-                        else geo.bounds
+                        else geo
                     )
-                    if (
-                        geo_bounds != ()
-                    ):  # Some shapely geometries (collections) can return empty bounds
+                    if geom is None or geom.is_empty:
+                        continue
+                    geo_bounds = geom.bounds  # may be (nan, nan, nan, nan)
+                    if _valid_bounds(geo_bounds):
                         bounds.append(geo_bounds)
 
-            # Cache envelope if we have the global envelope
+            # Cache the envelope only for the global (layers is None) case.
             if layers is None:
+                layer_bounds = bounds_union(bounds) if bounds else None
                 self._bounds = (
-                    bounds_union(bounds) if len(bounds) > 0 else None
+                    layer_bounds if _valid_bounds(layer_bounds) else None
                 )
 
-        # Merge envelopes of children cells
+        # --- Merge envelopes of children cells ----------------------------------
         for cell in self.cells:
             cell_bounds = cell["cell"].get_bounds(layers)
-            if cell_bounds is not None:
-                bounds.append(
-                    transform_bounds(
-                        cell_bounds,
-                        cell["origin"],
-                        rotation=cell["angle"] or 0,
-                    )
-                )
+            if not _valid_bounds(cell_bounds):
+                continue
 
-        return bounds_union(bounds) if len(bounds) > 0 else None
+            # `x or 0` does NOT catch nan (bool(nan) is True), so be explicit.
+            angle = cell["angle"]
+            rotation = (
+                0 if angle is None or not math.isfinite(angle) else angle
+            )
+
+            transformed = transform_bounds(
+                cell_bounds,
+                cell["origin"],
+                rotation=rotation,
+            )
+            if _valid_bounds(transformed):
+                bounds.append(transformed)
+
+        result = bounds_union(bounds) if bounds else None
+        return result if _valid_bounds(result) else None
 
     @property
     def size(self):
@@ -189,6 +202,7 @@ class Cell:
         Generate a region layer around all objects on `layers` and place it on layer `region_layer`.
         If `layers` is None, all layers are used.
         """
+        # print(self.get_bounds(layers))
         self.add_to_layer(region_layer, box(*self.get_bounds(layers)))
 
     def add_frame(
