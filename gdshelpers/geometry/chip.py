@@ -58,6 +58,13 @@ class Cell:
         # self._bounds is None if the bounds need to be recalculated or if the cell is empty (in which case
         # recalculating them is cheap and we don't need to cache them)
 
+    @property
+    def bounds(self):
+        """
+        The outer bounding box of the cell. Returns `None` if it is empty.
+        """
+        return self.get_bounds(layers=None)
+
     def get_bounds(self, layers: Optional[List[int]] = None):
         """
         Calculates and returns the envelope for the given layers.
